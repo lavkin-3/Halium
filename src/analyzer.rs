@@ -1,180 +1,291 @@
 use std::collections::HashSet;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use regex::Regex;
-use crate::package_map::{get_package_map, GUI_MODULES};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::package_map::{pypi_package, GUI_MODULES};
+use crate::process::hide_console;
 
 #[derive(Debug, Clone)]
 pub struct AnalysisResult {
-    /// Внешние зависимости (PyPI пакеты)
+    /// Сторонние дистрибутивы PyPI, необходимые скрипту.
     pub external_packages: Vec<String>,
-    /// Все найденные модули верхнего уровня (включая локальные)
-    #[allow(dead_code)]
-    pub detected_modules: Vec<String>,
-    /// Обнаружено ли использование GUI фреймворков
+    /// Найден ли GUI-фреймворк (включая импорты из локальных модулей).
     pub is_gui: bool,
-    /// Проверенные локальные py файлы
-    #[allow(dead_code)]
-    pub local_files: Vec<PathBuf>,
 }
 
-/// Получение списка модулей стандартной библиотеки Python.
-pub fn get_stdlib_modules(python_path: &Path) -> HashSet<String> {
-    let mut stdlib = HashSet::new();
+/// Разбирает исходники через AST Python: регулярные выражения ломались на комментариях,
+/// многострочных конструкциях, относительных импортах и пакетах с `__init__.py`.
+const ANALYZER_SCRIPT: &str = r#"
+import ast
+import sys
+from pathlib import Path
 
-    // Попытка вызвать python -c "import sys; print('\n'.join(sys.stdlib_module_names))"
+
+def fail(message):
+    print(message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def main():
+    if not hasattr(sys, "stdlib_module_names"):
+        fail("Halium: требуется Python 3.10 или новее")
+
+    entry = Path(sys.argv[1]).resolve()
+    root = entry.parent
+    pending = []
+    visited = set()
+    imports = set()
+
+    def add_file(path, module, is_package):
+        key = path.resolve()
+        if key in visited:
+            return
+        try:
+            source = path.read_bytes()
+        except OSError as exc:
+            fail(f"Не удалось прочитать {path}: {exc}")
+        visited.add(key)
+        pending.append((path, module, is_package, source))
+
+    def enqueue_module(name):
+        if not name:
+            return False
+        parts = name.split(".")
+        if not all(part.isidentifier() for part in parts):
+            return False
+        local = False
+        for i in range(1, len(parts) + 1):
+            prefix = parts[:i]
+            dir_path = root.joinpath(*prefix)
+            init_path = dir_path / "__init__.py"
+            if i < len(parts):
+                if not dir_path.is_dir():
+                    return local
+                local = True
+                if init_path.is_file():
+                    add_file(init_path, ".".join(prefix), True)
+            else:
+                py_path = root.joinpath(*prefix[:-1], prefix[-1] + ".py")
+                if py_path.is_file():
+                    add_file(py_path, name, False)
+                    local = True
+                elif init_path.is_file():
+                    add_file(init_path, name, True)
+                    local = True
+                elif dir_path.is_dir():
+                    local = True
+        return local
+
+    def add_import(name):
+        top = name.split(".")[0]
+        if top.isidentifier():
+            imports.add(top)
+
+    def resolve_relative(level, module, package, path):
+        parts = package.split(".") if package else []
+        if level > len(parts):
+            fail(f"Относительный импорт вне пакета: {path}")
+        base = parts[: len(parts) - level + 1]
+        if module:
+            base.extend(module.split("."))
+        return ".".join(base)
+
+    def const_str(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        return None
+
+    class ImportVisitor(ast.NodeVisitor):
+        def __init__(self, path, module, is_package):
+            self.path = path
+            self.package = module if is_package else module.rpartition(".")[0]
+            self.type_checking_names = {"TYPE_CHECKING"}
+            self.typing_module_names = {"typing"}
+            self.import_module_names = set()
+            self.importlib_module_names = {"importlib"}
+
+        def visit_Import(self, node):
+            for alias in node.names:
+                top = alias.name.split(".")[0]
+                bound = alias.asname or top
+                if top == "typing":
+                    self.typing_module_names.add(bound)
+                if top == "importlib":
+                    self.importlib_module_names.add(bound)
+                if not enqueue_module(alias.name):
+                    add_import(alias.name)
+
+        def visit_ImportFrom(self, node):
+            module = node.module or ""
+            if node.level:
+                target = resolve_relative(node.level, module, self.package, self.path)
+            else:
+                target = module
+
+            if not node.level and target.split(".")[0] == "typing":
+                for alias in node.names:
+                    if alias.name == "TYPE_CHECKING":
+                        self.type_checking_names.add(alias.asname or alias.name)
+            if not node.level and target == "importlib":
+                for alias in node.names:
+                    if alias.name == "import_module":
+                        self.import_module_names.add(alias.asname or alias.name)
+
+            base_local = enqueue_module(target) if target else True
+            if not base_local and not node.level:
+                add_import(target)
+
+            for alias in node.names:
+                if alias.name != "*":
+                    candidate = f"{target}.{alias.name}" if target else alias.name
+                    enqueue_module(candidate)
+
+        def visit_If(self, node):
+            if self.is_type_checking(node.test):
+                for child in node.orelse:
+                    self.visit(child)
+            else:
+                self.generic_visit(node)
+
+        def is_type_checking(self, node):
+            if isinstance(node, ast.Name):
+                return node.id in self.type_checking_names
+            return (
+                isinstance(node, ast.Attribute)
+                and node.attr == "TYPE_CHECKING"
+                and isinstance(node.value, ast.Name)
+                and node.value.id in self.typing_module_names
+            )
+
+        def visit_Call(self, node):
+            func = node.func
+            dynamic = False
+            if isinstance(func, ast.Name) and (
+                func.id in self.import_module_names or func.id == "__import__"
+            ):
+                dynamic = True
+            elif (
+                isinstance(func, ast.Attribute)
+                and func.attr == "import_module"
+                and isinstance(func.value, ast.Name)
+                and func.value.id in self.importlib_module_names
+            ):
+                dynamic = True
+
+            if dynamic and node.args:
+                name = const_str(node.args[0])
+                if name is not None:
+                    if name.startswith("."):
+                        package_expr = node.args[1] if len(node.args) > 1 else None
+                        if isinstance(package_expr, ast.Name) and package_expr.id == "__package__":
+                            package = self.package
+                        else:
+                            package = const_str(package_expr) if package_expr is not None else self.package
+                        if package is not None:
+                            level = len(name) - len(name.lstrip("."))
+                            target = resolve_relative(level, name[level:], package, self.path)
+                            if not enqueue_module(target):
+                                add_import(target)
+                    elif not enqueue_module(name):
+                        add_import(name)
+            self.generic_visit(node)
+
+    add_file(entry, "__main__", False)
+    while pending:
+        path, module, is_package, source = pending.pop()
+        try:
+            tree = ast.parse(source, filename=str(path))
+        except (SyntaxError, ValueError) as exc:
+            fail(f"Не удалось разобрать {path}: {exc}")
+        ImportVisitor(path, module, is_package).visit(tree)
+
+    for name in sorted(sys.stdlib_module_names):
+        print(f"STDLIB {name}")
+    for name in sorted(imports):
+        print(f"IMPORT {name}")
+
+
+if __name__ == "__main__":
+    main()
+"#;
+
+/// Запускает AST-анализатор и сопоставляет найденные импорты с пакетами PyPI.
+pub fn analyze_python_script(
+    script_path: &Path,
+    python_path: &Path,
+) -> Result<AnalysisResult, String> {
+    let script_path = std::path::absolute(script_path).map_err(|e| {
+        format!(
+            "Не удалось определить путь к скрипту {}: {e}",
+            script_path.display()
+        )
+    })?;
+    if !script_path.is_file() {
+        return Err(format!("Скрипт не найден: {}", script_path.display()));
+    }
+
     let mut cmd = Command::new(python_path);
-    cmd.args(["-c", "import sys; print('\\n'.join(getattr(sys, 'stdlib_module_names', ())))"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    let output = cmd.output();
+    hide_console(&mut cmd);
+    cmd.args(["-I", "-X", "utf8", "-c", ANALYZER_SCRIPT])
+        .arg(&script_path)
+        .stdin(Stdio::null());
+    let output = cmd.output().map_err(|e| {
+        format!(
+            "Не удалось запустить Python ({}): {e}",
+            python_path.display()
+        )
+    })?;
 
-    if let Ok(out) = output {
-        if out.status.success() {
-            let text = String::from_utf8_lossy(&out.stdout);
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if !trimmed.is_empty() {
-                    stdlib.insert(trimmed.to_string());
-                }
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if detail.is_empty() {
+            format!(
+                "Анализатор Python завершился с кодом {:?}",
+                output.status.code()
+            )
+        } else {
+            detail
+        });
+    }
+
+    let stdout = String::from_utf8(output.stdout)
+        .map_err(|e| format!("Некорректный UTF-8 в выводе анализатора: {e}"))?;
+    let mut stdlib = HashSet::new();
+    let mut imported = HashSet::new();
+    for line in stdout.lines() {
+        if let Some(name) = line.strip_prefix("STDLIB ") {
+            if !name.is_empty() {
+                stdlib.insert(name.to_string());
+            }
+        } else if let Some(name) = line.strip_prefix("IMPORT ") {
+            if !name.is_empty() {
+                imported.insert(name.to_string());
             }
         }
     }
-
-    // Если Python вернул пусто (или старая версия), добавляем надежный базовый список стандартных библиотек
     if stdlib.is_empty() {
-        let fallback = [
-            "os", "sys", "re", "json", "math", "time", "datetime", "pathlib", "collections",
-            "itertools", "functools", "urllib", "http", "io", "subprocess", "threading",
-            "multiprocessing", "logging", "typing", "hashlib", "base64", "shutil", "glob",
-            "tempfile", "sqlite3", "csv", "xml", "unittest", "unittest.mock", "argparse",
-            "copy", "random", "string", "platform", "socket", "ssl", "uuid", "zipfile",
-            "tarfile", "gzip", "bz2", "queue", "signal", "ctypes", "inspect", "traceback",
-            "contextlib", "enum", "dataclasses", "asyncio", "heapq", "bisect", "shelve",
-            "pickle", "marshal", "weakref", "gc", "builtins", "__future__", "site", "venv",
-        ];
-        for m in fallback {
-            stdlib.insert(m.to_string());
-        }
+        return Err("Анализатор Python не вернул список стандартной библиотеки".to_string());
     }
 
-    stdlib
-}
-
-/// Рекурсивный поиск зависимостей по файлу и его локальным импортам
-pub fn analyze_python_script(script_path: &Path, python_path: &Path) -> Result<AnalysisResult, String> {
-    let script_dir = script_path.parent().unwrap_or(Path::new("."));
-    let stdlib = get_stdlib_modules(python_path);
-    let pkg_map = get_package_map();
-
-    let mut visited_files = HashSet::new();
-    let mut files_to_scan = vec![script_path.to_path_buf()];
-
-    let mut all_raw_imports = HashSet::new();
+    let mut external = HashSet::new();
     let mut is_gui = false;
-
-    // Регулярные выражения для парсинга операторов импорта:
-    // 1) import foo, bar as b, baz
-    // 2) from foo.bar import baz, qux
-    let re_import = Regex::new(r"(?m)^\s*import\s+([^#\n]+)").map_err(|e| e.to_string())?;
-    let re_from = Regex::new(r"(?m)^\s*from\s+([a-zA-Z0-9_\.]+)\s+import").map_err(|e| e.to_string())?;
-
-    while let Some(current_file) = files_to_scan.pop() {
-        let canonical = current_file.canonicalize().unwrap_or_else(|_| current_file.clone());
-        if !visited_files.insert(canonical) {
-            continue;
-        }
-
-        let content = match fs::read_to_string(&current_file) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("Не удалось прочитать {}: {}", current_file.display(), e);
-                continue;
-            }
-        };
-
-        // Поиск `import ...`
-        for cap in re_import.captures_iter(&content) {
-            if let Some(matched) = cap.get(1) {
-                for item in matched.as_str().split(',') {
-                    let token = item.trim().split_whitespace().next().unwrap_or("");
-                    if !token.is_empty() {
-                        let top_mod = token.split('.').next().unwrap_or(token);
-                        all_raw_imports.insert(top_mod.to_string());
-                    }
-                }
-            }
-        }
-
-        // Поиск `from ... import ...`
-        for cap in re_from.captures_iter(&content) {
-            if let Some(matched) = cap.get(1) {
-                let token = matched.as_str().trim();
-                let top_mod = token.split('.').next().unwrap_or(token);
-                if !top_mod.is_empty() && !top_mod.starts_with('.') {
-                    all_raw_imports.insert(top_mod.to_string());
-                }
-            }
-        }
-
-        // Проверяем, есть ли среди импортов локальные файлы в директории скрипта
-        for imp in &all_raw_imports {
-            let candidate_py = script_dir.join(format!("{}.py", imp));
-            let candidate_dir = script_dir.join(imp).join("__init__.py");
-
-            if candidate_py.exists() && !visited_files.contains(&candidate_py.canonicalize().unwrap_or_else(|_| candidate_py.clone())) {
-                files_to_scan.push(candidate_py);
-            } else if candidate_dir.exists() && !visited_files.contains(&candidate_dir.canonicalize().unwrap_or_else(|_| candidate_dir.clone())) {
-                files_to_scan.push(candidate_dir);
-            }
-        }
-    }
-
-    // Фильтрация импортов: убираем stdlib и локальные модули
-    let mut external_packages = HashSet::new();
-    let mut detected_modules: Vec<String> = all_raw_imports.iter().cloned().collect();
-    detected_modules.sort();
-
-    for imp in &all_raw_imports {
-        // Проверка на GUI
-        if GUI_MODULES.contains(&imp.as_str()) {
+    for module in imported {
+        if GUI_MODULES.contains(&module.as_str()) {
             is_gui = true;
         }
-
-        // Если это стандартная библиотека Python - пропускаем
-        if stdlib.contains(imp) {
+        if stdlib.contains(&module) {
             continue;
         }
-
-        // Если это локальный файл/папка скрипта - пропускаем
-        let local_file = script_dir.join(format!("{}.py", imp));
-        let local_dir = script_dir.join(imp);
-        if local_file.exists() || (local_dir.is_dir() && local_dir.join("__init__.py").exists()) {
-            continue;
-        }
-
-        // Сопоставление с PyPI пакетом
-        if let Some(&pypi_name) = pkg_map.get(imp.as_str()) {
-            if !pypi_name.is_empty() {
-                external_packages.insert(pypi_name.to_string());
-            }
-        } else {
-            // Если нет в словаре сопоставления, берем исходное имя модуля
-            external_packages.insert(imp.clone());
+        let package = pypi_package(&module).unwrap_or(module.as_str());
+        if !package.is_empty() {
+            external.insert(package.to_string());
         }
     }
-
-    let mut pkg_list: Vec<String> = external_packages.into_iter().collect();
-    pkg_list.sort();
+    let mut external_packages: Vec<String> = external.into_iter().collect();
+    external_packages.sort();
 
     Ok(AnalysisResult {
-        external_packages: pkg_list,
-        detected_modules,
+        external_packages,
         is_gui,
-        local_files: visited_files.into_iter().collect(),
     })
 }

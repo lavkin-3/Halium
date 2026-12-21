@@ -4,6 +4,14 @@
 *.so
 *.dylib
 *.pdb
+*.zip
+*.spec
+/build/
+/dist/
+_selftest/
+/.venv/
+__pycache__/
+*.pyc
 /mingw_tools/
 /mingw_libs/
 /.cargo/
@@ -11,3 +19,7 @@
 Thumbs.db
 .idea/
 .vscode/
+.agents/
+.claude/
+.codex/
+.cursor/

@@ -1,89 +1,48 @@
-use std::collections::HashMap;
+/// Соответствие имени импорта имени дистрибутива на PyPI.
+/// Пакеты с совпадающими именами сюда не входят: для них используется имя импорта.
+pub const PACKAGE_MAP: &[(&str, &str)] = &[
+    ("cv2", "opencv-python"),
+    ("PIL", "Pillow"),
+    ("skimage", "scikit-image"),
+    ("fitz", "PyMuPDF"),
+    ("bs4", "beautifulsoup4"),
+    ("dotenv", "python-dotenv"),
+    ("telebot", "pyTelegramBotAPI"),
+    ("telegram", "python-telegram-bot"),
+    ("discord", "discord.py"),
+    ("jwt", "PyJWT"),
+    ("websocket", "websocket-client"),
+    ("googleapiclient", "google-api-python-client"),
+    ("dns", "dnspython"),
+    ("yaml", "PyYAML"),
+    ("docx", "python-docx"),
+    ("pptx", "python-pptx"),
+    ("dateutil", "python-dateutil"),
+    ("serial", "pyserial"),
+    ("Crypto", "pycryptodome"),
+    ("nacl", "PyNaCl"),
+    ("OpenSSL", "pyOpenSSL"),
+    ("jose", "python-jose"),
+    ("sklearn", "scikit-learn"),
+    ("win32api", "pywin32"),
+    ("win32con", "pywin32"),
+    ("win32gui", "pywin32"),
+    ("win32process", "pywin32"),
+    ("win32com", "pywin32"),
+    ("pythoncom", "pywin32"),
+    ("psycopg2", "psycopg2-binary"),
+    ("sqlalchemy", "SQLAlchemy"),
+    ("tortoise", "tortoise-orm"),
+    ("wx", "wxPython"),
+];
 
-/// Получить словарь соответствия имени импорта -> имени пакета на PyPI.
-/// Содержит более 45 популярных библиотек с различающимися именами.
-pub fn get_package_map() -> HashMap<&'static str, &'static str> {
-    let mut map = HashMap::new();
-    
-    // Компьютерное зрение и обработка изображений
-    map.insert("cv2", "opencv-python");
-    map.insert("PIL", "Pillow");
-    map.insert("skimage", "scikit-image");
-    map.insert("fitz", "PyMuPDF");
-    map.insert("imageio", "imageio");
-    
-    // Парсинг, веб и сети
-    map.insert("bs4", "beautifulsoup4");
-    map.insert("dotenv", "python-dotenv");
-    map.insert("telebot", "pyTelegramBotAPI");
-    map.insert("telegram", "python-telegram-bot");
-    map.insert("discord", "discord.py");
-    map.insert("jwt", "PyJWT");
-    map.insert("websocket", "websocket-client");
-    map.insert("googleapiclient", "google-api-python-client");
-    map.insert("dns", "dnspython");
-    
-    // Форматы данных и документы
-    map.insert("yaml", "PyYAML");
-    map.insert("docx", "python-docx");
-    map.insert("pptx", "python-pptx");
-    map.insert("dateutil", "python-dateutil");
-    map.insert("openpyxl", "openpyxl");
-    map.insert("xlsxwriter", "XlsxWriter");
-    map.insert("xlrd", "xlrd");
-    map.insert("serial", "pyserial");
-    
-    // Криптография и безопасность
-    map.insert("Crypto", "pycryptodome");
-    map.insert("nacl", "PyNaCl");
-    map.insert("OpenSSL", "pyOpenSSL");
-    map.insert("jose", "python-jose");
-    
-    // Data Science и ML
-    map.insert("sklearn", "scikit-learn");
-    map.insert("torch", "torch");
-    map.insert("torchvision", "torchvision");
-    map.insert("torchaudio", "torchaudio");
-    map.insert("seaborn", "seaborn");
-    map.insert("matplotlib", "matplotlib");
-    map.insert("pandas", "pandas");
-    map.insert("numpy", "numpy");
-    map.insert("scipy", "scipy");
-    
-    // Windows API и системные утилиты
-    map.insert("win32api", "pywin32");
-    map.insert("win32con", "pywin32");
-    map.insert("win32gui", "pywin32");
-    map.insert("win32process", "pywin32");
-    map.insert("win32com", "pywin32");
-    map.insert("pythoncom", "pywin32");
-    map.insert("psutil", "psutil");
-    map.insert("win10toast", "win10toast");
-    map.insert("winshell", "winshell");
-    
-    // Базы данных и ORM
-    map.insert("psycopg2", "psycopg2-binary");
-    map.insert("pymongo", "pymongo");
-    map.insert("redis", "redis");
-    map.insert("sqlalchemy", "SQLAlchemy");
-    map.insert("tortoise", "tortoise-orm");
-    
-    // GUI библиотеки
-    map.insert("tkinter", ""); // Встроено в стандартный Python для Windows
-    map.insert("customtkinter", "customtkinter");
-    map.insert("PyQt5", "PyQt5");
-    map.insert("PyQt6", "PyQt6");
-    map.insert("PySide2", "PySide2");
-    map.insert("PySide6", "PySide6");
-    map.insert("pygame", "pygame");
-    map.insert("kivy", "kivy");
-    map.insert("wx", "wxPython");
-    map.insert("flet", "flet");
-
-    map
+pub fn pypi_package(import_name: &str) -> Option<&'static str> {
+    PACKAGE_MAP
+        .iter()
+        .find(|(module, _)| *module == import_name)
+        .map(|(_, package)| *package)
 }
 
-/// Список GUI библиотек для автоматического добавления флага `--noconsole`
 pub const GUI_MODULES: &[&str] = &[
     "tkinter",
     "customtkinter",
@@ -97,13 +56,27 @@ pub const GUI_MODULES: &[&str] = &[
     "flet",
 ];
 
-/// Пакеты, требующие `--collect-all` в PyInstaller
-pub const COLLECT_ALL_PACKAGES: &[&str] = &[
-    "customtkinter",
-    "certifi",
-    "imageio",
-    "scipy",
-    "sklearn",
-    "matplotlib",
-    "torch",
+/// Пары «имя модуля для PyInstaller» — «имя дистрибутива для pip».
+pub const COLLECT_ALL_MODULES: &[(&str, &str)] = &[
+    ("customtkinter", "customtkinter"),
+    ("certifi", "certifi"),
+    ("imageio", "imageio"),
+    ("scipy", "scipy"),
+    ("sklearn", "scikit-learn"),
+    ("matplotlib", "matplotlib"),
+    ("torch", "torch"),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_only_real_pypi_renames() {
+        assert_eq!(pypi_package("bs4"), Some("beautifulsoup4"));
+        assert_eq!(pypi_package("yaml"), Some("PyYAML"));
+        assert_eq!(pypi_package("PIL"), Some("Pillow"));
+        assert_eq!(pypi_package("Crypto"), Some("pycryptodome"));
+        assert_eq!(pypi_package("requests"), None);
+    }
+}

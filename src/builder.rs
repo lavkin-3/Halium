@@ -5,7 +5,10 @@ use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use which::which;
 
@@ -20,6 +23,7 @@ pub enum BuildStep {
     CompilingExe,
     CleaningUp,
     Completed(PathBuf),
+    Cancelled,
     Failed(String),
 }
 
@@ -38,6 +42,63 @@ pub struct BuildOptions {
     pub is_gui: bool,
     pub icon_path: Option<PathBuf>,
     pub additional_data: Vec<PathBuf>,
+    pub control: BuildControl,
+}
+
+pub const BUILD_CANCELLED: &str = "Сборка отменена пользователем";
+
+#[derive(Debug, Clone, Default)]
+pub struct BuildControl {
+    cancel: Arc<AtomicBool>,
+    child_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl BuildControl {
+    pub fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(pid) = self.pid() {
+            kill_process_tree(pid);
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child_pid.lock().ok().and_then(|pid| *pid)
+    }
+
+    fn set_pid(&self, pid: Option<u32>) {
+        if let Ok(mut slot) = self.child_pid.lock() {
+            *slot = pid;
+        }
+    }
+}
+
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("taskkill");
+        cmd.arg("/PID").arg(pid.to_string()).arg("/T").arg("/F");
+        hide_console(&mut cmd);
+        let _ = cmd.output();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .output();
+    }
+}
+
+fn check_cancel(control: &BuildControl) -> Result<(), String> {
+    if control.is_cancelled() {
+        Err(BUILD_CANCELLED.to_string())
+    } else {
+        Ok(())
+    }
 }
 
 fn probe_python(exe: &Path, launcher: bool) -> Option<PathBuf> {
@@ -206,12 +267,15 @@ fn run_command_streaming(
     mut cmd: Command,
     tx: &Sender<LogMessage>,
     error_prefix: &str,
+    control: &BuildControl,
 ) -> Result<(), String> {
+    check_cancel(control)?;
     hide_console(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("{error_prefix}: {e}"))?;
+    control.set_pid(Some(child.id()));
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -229,11 +293,39 @@ fn run_command_streaming(
             .unwrap_or_default()
     });
 
-    let status = child.wait();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if control.is_cancelled() {
+                    kill_process_tree(child.id());
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                control.set_pid(None);
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err(format!(
+                    "{error_prefix}: не удалось дождаться процесса: {e}"
+                ));
+            }
+        }
+    };
+    control.set_pid(None);
     let _ = out_thread.join();
     let tail = err_thread.join().unwrap_or_default();
-    let status =
-        status.map_err(|e| format!("{error_prefix}: не удалось дождаться процесса: {e}"))?;
+    if control.is_cancelled() {
+        return Err(BUILD_CANCELLED.to_string());
+    }
+    let Some(status) = status else {
+        return Err(BUILD_CANCELLED.to_string());
+    };
     if status.success() {
         return Ok(());
     }
@@ -256,17 +348,21 @@ fn create_venv(
     venv_dir: &Path,
     venv_python: &Path,
     tx: &Sender<LogMessage>,
+    control: &BuildControl,
 ) -> Result<(), String> {
+    check_cancel(control)?;
     if let Some(uv) = uv {
         log(tx, "Создание venv через uv...");
         let mut cmd = Command::new(uv);
         cmd.arg("venv").arg("--python").arg(python).arg(venv_dir);
-        match run_command_streaming(cmd, tx, "Сбой создания venv через uv") {
+        match run_command_streaming(cmd, tx, "Сбой создания venv через uv", control)
+        {
             Ok(()) if venv_python.is_file() => return Ok(()),
             Ok(()) => log(
                 tx,
                 "uv не создал интерпретатор venv — пробуем python -m venv.",
             ),
+            Err(e) if e == BUILD_CANCELLED => return Err(e),
             Err(e) => log(
                 tx,
                 format!("uv не смог создать venv: {e}. Пробуем стандартный python -m venv."),
@@ -283,7 +379,7 @@ fn create_venv(
     );
     let mut cmd = Command::new(python);
     cmd.args(["-I", "-X", "utf8", "-m", "venv"]).arg(venv_dir);
-    run_command_streaming(cmd, tx, "Сбой создания venv через python")?;
+    run_command_streaming(cmd, tx, "Сбой создания venv через python", control)?;
     if !venv_python.is_file() {
         return Err(format!(
             "Интерпретатор venv не найден: {}",
@@ -291,6 +387,50 @@ fn create_venv(
         ));
     }
     Ok(())
+}
+
+fn install_packages(
+    uv: Option<&Path>,
+    venv_python: &Path,
+    packages: &[String],
+    tx: &Sender<LogMessage>,
+    control: &BuildControl,
+    error_prefix: &str,
+) -> Result<(), String> {
+    let mut cmd = if let Some(uv) = uv {
+        let mut cmd = Command::new(uv);
+        cmd.args(["pip", "install", "--python"]).arg(venv_python);
+        cmd
+    } else {
+        let mut cmd = Command::new(venv_python);
+        cmd.args([
+            "-I",
+            "-X",
+            "utf8",
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+        ]);
+        cmd
+    };
+    for package in packages {
+        cmd.arg(package);
+    }
+    run_command_streaming(cmd, tx, error_prefix, control)
+}
+
+fn add_data_argument(source: &Path, destination: Option<&OsStr>) -> OsString {
+    let destination = match destination {
+        Some(destination) => destination,
+        None if source.is_dir() => source.file_name().unwrap_or_else(|| OsStr::new(".")),
+        None => OsStr::new("."),
+    };
+    let mut argument = OsString::new();
+    argument.push(source.as_os_str());
+    argument.push(if cfg!(windows) { ";" } else { ":" });
+    argument.push(destination);
+    argument
 }
 
 fn metadata_name(dep: &str) -> Option<&str> {
@@ -368,8 +508,10 @@ pub fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<Pa
         is_gui,
         icon_path,
         additional_data,
+        control,
     } = options;
 
+    check_cancel(&control)?;
     let script_path = std::path::absolute(&script_path).map_err(|e| {
         format!(
             "Не удалось определить путь к скрипту {}: {e}",
@@ -441,71 +583,58 @@ pub fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<Pa
         BuildStep::CreatingVenv,
         format!("Создание чистого venv: {}", venv_dir.display()),
     );
-    create_venv(&python, uv.as_deref(), &venv_dir, &venv_python, tx)?;
+    create_venv(
+        &python,
+        uv.as_deref(),
+        &venv_dir,
+        &venv_python,
+        tx,
+        &control,
+    )?;
+    check_cancel(&control)?;
 
     log_step(
         tx,
         BuildStep::InstallingDependencies,
         "Установка PyInstaller и зависимостей в изолированное окружение...",
     );
-    let mut packages = vec!["PyInstaller".to_string()];
-    packages.extend(dependencies.iter().cloned());
+    let mut required_packages = vec!["pyinstaller".to_string()];
+    required_packages.extend(dependencies.iter().cloned());
+    let mut packages = required_packages.clone();
     packages.extend(optional_dependencies.iter().cloned());
     log(tx, format!("Пакеты к установке: {}", packages.join(", ")));
-    let mut install_cmd = if let Some(uv) = uv.as_deref() {
-        let mut cmd = Command::new(uv);
-        cmd.args(["pip", "install", "--python"]).arg(&venv_python);
-        cmd
-    } else {
-        let mut cmd = Command::new(&venv_python);
-        cmd.args([
-            "-I",
-            "-X",
-            "utf8",
-            "-m",
-            "pip",
-            "install",
-            "--disable-pip-version-check",
-        ]);
-        cmd
-    };
-    install_cmd.arg("pyinstaller");
-    for dep in &dependencies {
-        install_cmd.arg(dep);
-    }
-    run_command_streaming(
-        install_cmd,
+    if let Err(error) = install_packages(
+        uv.as_deref(),
+        &venv_python,
+        &required_packages,
         tx,
+        &control,
         "Не удалось установить PyInstaller и зависимости",
-    )
-    .map_err(|e| format!("{e}\nПроверьте имена пакетов и подключение к интернету."))?;
+    ) {
+        if error == BUILD_CANCELLED {
+            return Err(error);
+        }
+        return Err(format!(
+            "{error}\nПроверьте имена пакетов и подключение к интернету."
+        ));
+    }
+    check_cancel(&control)?;
 
     let mut failed_optional = HashSet::new();
     for dep in &optional_dependencies {
+        check_cancel(&control)?;
         log(tx, format!("Установка опционального пакета: {dep}"));
-        let mut optional_cmd = if let Some(uv) = uv.as_deref() {
-            let mut cmd = Command::new(uv);
-            cmd.args(["pip", "install", "--python"]).arg(&venv_python);
-            cmd
-        } else {
-            let mut cmd = Command::new(&venv_python);
-            cmd.args([
-                "-I",
-                "-X",
-                "utf8",
-                "-m",
-                "pip",
-                "install",
-                "--disable-pip-version-check",
-            ]);
-            cmd
-        };
-        optional_cmd.arg(dep);
-        if let Err(error) = run_command_streaming(
-            optional_cmd,
+        if let Err(error) = install_packages(
+            uv.as_deref(),
+            &venv_python,
+            std::slice::from_ref(dep),
             tx,
+            &control,
             &format!("Не удалось установить опциональный пакет {dep}"),
         ) {
+            if error == BUILD_CANCELLED {
+                return Err(error);
+            }
             log(
                 tx,
                 format!(
@@ -515,6 +644,7 @@ pub fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<Pa
             failed_optional.insert(dep.clone());
         }
     }
+    check_cancel(&control)?;
     let mut active_dependencies = dependencies.clone();
     for dep in &optional_dependencies {
         if !failed_optional.contains(dep) {
@@ -522,6 +652,7 @@ pub fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<Pa
         }
     }
 
+    check_cancel(&control)?;
     log_step(tx, BuildStep::CompilingExe, "Запуск PyInstaller...");
     let dist_dir = temp_dir.path().join("dist");
     let work_dir = temp_dir.path().join("build");
@@ -560,9 +691,7 @@ pub fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<Pa
         log(tx, format!("Добавлена иконка: {}", icon.display()));
     }
     for data in &additional_data {
-        let mut pair = OsString::new();
-        pair.push(data.as_os_str());
-        pair.push(if cfg!(windows) { ";." } else { ":." });
+        let pair = add_data_argument(data, None);
         py_cmd.arg("--add-data").arg(&pair);
         log(tx, format!("Добавлен ресурс: {}", data.display()));
     }
@@ -583,7 +712,8 @@ pub fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<Pa
         }
     }
     py_cmd.arg(script_name).current_dir(script_dir);
-    run_command_streaming(py_cmd, tx, "Ошибка выполнения PyInstaller")?;
+    run_command_streaming(py_cmd, tx, "Ошибка выполнения PyInstaller", &control)?;
+    check_cancel(&control)?;
 
     let mut exe_name = stem.to_os_string();
     if cfg!(windows) {
@@ -598,6 +728,7 @@ pub fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<Pa
         ));
     }
 
+    check_cancel(&control)?;
     log_step(
         tx,
         BuildStep::CleaningUp,
@@ -614,6 +745,7 @@ pub fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<Pa
             ),
         );
     }
+    check_cancel(&control)?;
     fs::copy(&built_exe, &target_exe)
         .map_err(|e| format!("Не удалось скопировать EXE в {}: {e}", target_exe.display()))?;
     drop(temp_dir);
@@ -628,6 +760,13 @@ pub fn run_build_pipeline(options: BuildOptions, tx: Sender<LogMessage>) {
             BuildStep::Completed(exe_path.clone()),
             format!("Готово: {}", exe_path.display()),
         ),
+        Err(error) if error == BUILD_CANCELLED => {
+            let _ = tx.send(LogMessage {
+                step: Some(BuildStep::Cancelled),
+                text: error,
+                is_error: false,
+            });
+        }
         Err(error) => {
             let _ = tx.send(LogMessage {
                 step: Some(BuildStep::Failed(error.clone())),
@@ -718,7 +857,7 @@ sys.stderr.buffer.write(b'\xcf\xf0\xe8\xe2\xe5\xf2\n')"#;
         let mut cmd = Command::new(python);
         cmd.args(["-I", "-X", "utf8", "-c", script]);
         let (tx, rx) = std::sync::mpsc::channel();
-        run_command_streaming(cmd, &tx, "проверка").unwrap();
+        run_command_streaming(cmd, &tx, "проверка", &BuildControl::default()).unwrap();
         let messages: Vec<LogMessage> = rx.try_iter().collect();
         assert!(messages.iter().any(|message| message.text == "Привет"));
         let replacements = "\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}";
@@ -731,5 +870,77 @@ sys.stderr.buffer.write(b'\xcf\xf0\xe8\xe2\xe5\xf2\n')"#;
             "оба потока должны пережить невалидный UTF-8"
         );
         assert!(messages.iter().all(|message| !message.is_error));
+    }
+
+    #[test]
+    fn add_data_argument_uses_type_based_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("data.txt");
+        fs::write(&file, b"data").unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir(&assets).unwrap();
+        let separator = if cfg!(windows) { ";" } else { ":" };
+
+        let mut expected_file = OsString::from(file.as_os_str());
+        expected_file.push(separator);
+        expected_file.push(".");
+        assert_eq!(add_data_argument(&file, None), expected_file);
+
+        let mut expected_assets = OsString::from(assets.as_os_str());
+        expected_assets.push(separator);
+        expected_assets.push("assets");
+        assert_eq!(add_data_argument(&assets, None), expected_assets);
+
+        let mut expected_explicit = OsString::from(assets.as_os_str());
+        expected_explicit.push(separator);
+        expected_explicit.push("custom/name");
+        assert_eq!(
+            add_data_argument(&assets, Some(OsStr::new("custom/name"))),
+            expected_explicit
+        );
+    }
+
+    #[test]
+    fn cancel_stops_child_process_cleanly() {
+        let Ok(python) = find_python_executable() else {
+            eprintln!("Python не найден — проверка отмены пропущена");
+            return;
+        };
+        let control = BuildControl::default();
+        let mut cmd = Command::new(python);
+        cmd.args(["-I", "-X", "utf8", "-c", "import time; time.sleep(15)"]);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let worker_control = control.clone();
+        let handle = std::thread::spawn(move || {
+            run_command_streaming(cmd, &tx, "тест отмены", &worker_control)
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut pid = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(current) = control.pid() {
+                pid = Some(current);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = pid.expect("дочерний процесс не запустился");
+        control.request_cancel();
+        let result = handle.join().expect("поток сборки упал");
+        assert_eq!(result, Err(BUILD_CANCELLED.to_string()));
+        assert!(control.is_cancelled());
+
+        #[cfg(windows)]
+        {
+            let mut check = Command::new("tasklist");
+            check.args(["/FI", &format!("PID eq {pid}"), "/NH"]);
+            hide_console(&mut check);
+            let output = check.output().expect("tasklist не запустился");
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                !text.contains(&pid.to_string()),
+                "процесс {pid} всё ещё жив: {text}"
+            );
+        }
     }
 }

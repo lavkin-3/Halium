@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::package_map::{pypi_package, GUI_MODULES};
+use crate::package_map::{pypi_package, GUI_MODULES, KNOWN_PACKAGES, PACKAGE_MAP};
 use crate::process::hide_console;
 
 #[derive(Debug, Clone)]
@@ -38,6 +38,11 @@ def main():
     visited = set()
     imports = set()
     optional_imports = set()
+    known_packages = {
+        name.strip().lower()
+        for name in (sys.argv[2] if len(sys.argv) > 2 else "").split(",")
+        if name.strip()
+    }
 
     def add_file(path, module, is_package):
         key = path.resolve()
@@ -49,6 +54,12 @@ def main():
             fail(f"Не удалось прочитать {path}: {exc}")
         visited.add(key)
         pending.append((path, module, is_package, source))
+
+    def has_python_files(directory):
+        try:
+            return next(directory.rglob("*.py"), None) is not None
+        except OSError:
+            return False
 
     def enqueue_module(name):
         if not name:
@@ -64,9 +75,15 @@ def main():
             if i < len(parts):
                 if not dir_path.is_dir():
                     return local
-                local = True
                 if init_path.is_file():
                     add_file(init_path, ".".join(prefix), True)
+                    local = True
+                elif has_python_files(dir_path):
+                    if prefix[0].lower() in known_packages and not local:
+                        return False
+                    local = True
+                else:
+                    return local
             else:
                 py_path = root.joinpath(*prefix[:-1], prefix[-1] + ".py")
                 if py_path.is_file():
@@ -75,7 +92,9 @@ def main():
                 elif init_path.is_file():
                     add_file(init_path, name, True)
                     local = True
-                elif dir_path.is_dir():
+                elif dir_path.is_dir() and has_python_files(dir_path):
+                    if prefix[0].lower() in known_packages and not local:
+                        return False
                     local = True
         return local
 
@@ -262,10 +281,21 @@ pub fn analyze_python_script(
         return Err(format!("Скрипт не найден: {}", script_path.display()));
     }
 
+    let known_packages = PACKAGE_MAP
+        .iter()
+        .map(|(module, _)| module.to_ascii_lowercase())
+        .chain(
+            KNOWN_PACKAGES
+                .iter()
+                .map(|package| package.to_ascii_lowercase()),
+        )
+        .collect::<Vec<_>>()
+        .join(",");
     let mut cmd = Command::new(python_path);
     hide_console(&mut cmd);
     cmd.args(["-I", "-X", "utf8", "-c", ANALYZER_SCRIPT])
         .arg(&script_path)
+        .arg(known_packages)
         .stdin(Stdio::null());
     let output = cmd.output().map_err(|e| {
         format!(

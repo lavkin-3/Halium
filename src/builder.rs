@@ -1,6 +1,6 @@
 use std::collections::{HashSet, VecDeque};
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -34,6 +34,7 @@ pub struct LogMessage {
 pub struct BuildOptions {
     pub script_path: PathBuf,
     pub dependencies: Vec<String>,
+    pub optional_dependencies: Vec<String>,
     pub is_gui: bool,
     pub icon_path: Option<PathBuf>,
     pub additional_data: Vec<PathBuf>,
@@ -46,7 +47,11 @@ fn probe_python(exe: &Path, launcher: bool) -> Option<PathBuf> {
         cmd.arg("-3");
     }
     hide_console(&mut cmd);
-    let output = cmd.args(["-c", PROBE]).stdin(Stdio::null()).output().ok()?;
+    let output = cmd
+        .args(["-X", "utf8", "-c", PROBE])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -157,6 +162,45 @@ fn log_step(tx: &Sender<LogMessage>, step: BuildStep, text: impl Into<String>) {
     });
 }
 
+fn read_stream<R: std::io::Read>(
+    reader: R,
+    tx: &Sender<LogMessage>,
+    stream_name: &str,
+) -> VecDeque<String> {
+    let mut tail = VecDeque::new();
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string();
+                let _ = tx.send(LogMessage {
+                    step: None,
+                    text: text.clone(),
+                    is_error: false,
+                });
+                tail.push_back(text);
+                if tail.len() > 8 {
+                    tail.pop_front();
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(LogMessage {
+                    step: None,
+                    text: format!("Ошибка чтения {stream_name}: {e}"),
+                    is_error: true,
+                });
+                break;
+            }
+        }
+    }
+    tail
+}
+
 /// Выполняет команду, транслирует stdout/stderr в UI и возвращает хвост stderr при ошибке.
 fn run_command_streaming(
     mut cmd: Command,
@@ -174,57 +218,15 @@ fn run_command_streaming(
     let tx_out = tx.clone();
     let out_thread = std::thread::spawn(move || {
         if let Some(out) = stdout {
-            for line in BufReader::new(out).lines() {
-                match line {
-                    Ok(text) => {
-                        let _ = tx_out.send(LogMessage {
-                            step: None,
-                            text,
-                            is_error: false,
-                        });
-                    }
-                    Err(e) => {
-                        let _ = tx_out.send(LogMessage {
-                            step: None,
-                            text: format!("Ошибка чтения stdout: {e}"),
-                            is_error: true,
-                        });
-                        break;
-                    }
-                }
-            }
+            read_stream(out, &tx_out, "stdout");
         }
     });
 
     let tx_err = tx.clone();
     let err_thread = std::thread::spawn(move || {
-        let mut tail = VecDeque::new();
-        if let Some(err) = stderr {
-            for line in BufReader::new(err).lines() {
-                match line {
-                    Ok(text) => {
-                        let _ = tx_err.send(LogMessage {
-                            step: None,
-                            text: text.clone(),
-                            is_error: false,
-                        });
-                        tail.push_back(text);
-                        if tail.len() > 8 {
-                            tail.pop_front();
-                        }
-                    }
-                    Err(e) => {
-                        let _ = tx_err.send(LogMessage {
-                            step: None,
-                            text: format!("Ошибка чтения stderr: {e}"),
-                            is_error: true,
-                        });
-                        break;
-                    }
-                }
-            }
-        }
-        tail
+        stderr
+            .map(|err| read_stream(err, &tx_err, "stderr"))
+            .unwrap_or_default()
     });
 
     let status = child.wait();
@@ -280,7 +282,7 @@ fn create_venv(
         format!("Создание venv через python -m venv ({})", python.display()),
     );
     let mut cmd = Command::new(python);
-    cmd.args(["-I", "-m", "venv"]).arg(venv_dir);
+    cmd.args(["-I", "-X", "utf8", "-m", "venv"]).arg(venv_dir);
     run_command_streaming(cmd, tx, "Сбой создания venv через python")?;
     if !venv_python.is_file() {
         return Err(format!(
@@ -306,9 +308,7 @@ fn metadata_name(dep: &str) -> Option<&str> {
 }
 
 fn same_package(left: &str, right: &str) -> bool {
-    left.eq_ignore_ascii_case(right)
-        || left.to_ascii_lowercase().replace('_', "-")
-            == right.to_ascii_lowercase().replace('_', "-")
+    left.to_ascii_lowercase().replace('_', "-") == right.to_ascii_lowercase().replace('_', "-")
 }
 
 fn collect_all_modules(dependencies: &[String]) -> Vec<&'static str> {
@@ -324,10 +324,34 @@ fn collect_all_modules(dependencies: &[String]) -> Vec<&'static str> {
         .collect()
 }
 
+fn available_output_path(dir: &Path, file_name: &OsStr) -> PathBuf {
+    let target = dir.join(file_name);
+    if !target.exists() {
+        return target;
+    }
+    let file_name = Path::new(file_name);
+    let stem = file_name.file_stem().unwrap_or_default();
+    let extension = file_name.extension();
+    for index in 1u64.. {
+        let mut name = stem.to_os_string();
+        name.push(format!(" ({index})"));
+        if let Some(extension) = extension {
+            name.push(".");
+            name.push(extension);
+        }
+        let candidate = dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!("exhausted all output file suffixes")
+}
+
 fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<PathBuf, String> {
     let BuildOptions {
         script_path,
         dependencies,
+        optional_dependencies,
         is_gui,
         icon_path,
         additional_data,
@@ -372,6 +396,20 @@ fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<PathBu
         .map(|dep| dep.trim().to_string())
         .filter(|dep| !dep.is_empty() && seen.insert(dep.to_ascii_lowercase()))
         .collect();
+    let mut seen_optional = HashSet::new();
+    let optional_dependencies: Vec<String> = optional_dependencies
+        .into_iter()
+        .map(|dep| dep.trim().to_string())
+        .filter(|dep| !dep.is_empty() && seen_optional.insert(dep.to_ascii_lowercase()))
+        .filter(|dep| {
+            !dependencies.iter().any(|required| {
+                same_package(
+                    metadata_name(required).unwrap_or(required.as_str()),
+                    metadata_name(dep).unwrap_or(dep.as_str()),
+                )
+            })
+        })
+        .collect();
 
     let python = find_python_executable()?;
     let uv = which("uv").ok();
@@ -397,13 +435,25 @@ fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<PathBu
         BuildStep::InstallingDependencies,
         "Установка PyInstaller и зависимостей в изолированное окружение...",
     );
+    let mut packages = vec!["PyInstaller".to_string()];
+    packages.extend(dependencies.iter().cloned());
+    packages.extend(optional_dependencies.iter().cloned());
+    log(tx, format!("Пакеты к установке: {}", packages.join(", ")));
     let mut install_cmd = if let Some(uv) = uv.as_deref() {
         let mut cmd = Command::new(uv);
         cmd.args(["pip", "install", "--python"]).arg(&venv_python);
         cmd
     } else {
         let mut cmd = Command::new(&venv_python);
-        cmd.args(["-I", "-m", "pip", "install", "--disable-pip-version-check"]);
+        cmd.args([
+            "-I",
+            "-X",
+            "utf8",
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+        ]);
         cmd
     };
     install_cmd.arg("pyinstaller");
@@ -417,6 +467,48 @@ fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<PathBu
     )
     .map_err(|e| format!("{e}\nПроверьте имена пакетов и подключение к интернету."))?;
 
+    let mut failed_optional = HashSet::new();
+    for dep in &optional_dependencies {
+        log(tx, format!("Установка опционального пакета: {dep}"));
+        let mut optional_cmd = if let Some(uv) = uv.as_deref() {
+            let mut cmd = Command::new(uv);
+            cmd.args(["pip", "install", "--python"]).arg(&venv_python);
+            cmd
+        } else {
+            let mut cmd = Command::new(&venv_python);
+            cmd.args([
+                "-I",
+                "-X",
+                "utf8",
+                "-m",
+                "pip",
+                "install",
+                "--disable-pip-version-check",
+            ]);
+            cmd
+        };
+        optional_cmd.arg(dep);
+        if let Err(error) = run_command_streaming(
+            optional_cmd,
+            tx,
+            &format!("Не удалось установить опциональный пакет {dep}"),
+        ) {
+            log(
+                tx,
+                format!(
+                    "Предупреждение: опциональный пакет {dep} не установлен — сборка продолжится без него. {error}"
+                ),
+            );
+            failed_optional.insert(dep.clone());
+        }
+    }
+    let mut active_dependencies = dependencies.clone();
+    for dep in &optional_dependencies {
+        if !failed_optional.contains(dep) {
+            active_dependencies.push(dep.clone());
+        }
+    }
+
     log_step(tx, BuildStep::CompilingExe, "Запуск PyInstaller...");
     let dist_dir = temp_dir.path().join("dist");
     let work_dir = temp_dir.path().join("build");
@@ -428,6 +520,8 @@ fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<PathBu
     py_cmd
         .args([
             "-I",
+            "-X",
+            "utf8",
             "-m",
             "PyInstaller",
             "--noconfirm",
@@ -459,14 +553,14 @@ fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<PathBu
         py_cmd.arg("--add-data").arg(&pair);
         log(tx, format!("Добавлен ресурс: {}", data.display()));
     }
-    for module in collect_all_modules(&dependencies) {
+    for module in collect_all_modules(&active_dependencies) {
         py_cmd.arg("--collect-all").arg(module);
         log(
             tx,
             format!("Автоматически добавлен флаг --collect-all {module}"),
         );
     }
-    for dep in &dependencies {
+    for dep in &active_dependencies {
         if let Some(name) = metadata_name(dep) {
             py_cmd.arg("--copy-metadata").arg(name);
             log(
@@ -483,7 +577,7 @@ fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<PathBu
         exe_name.push(".exe");
     }
     let built_exe = dist_dir.join(&exe_name);
-    let target_exe = script_dir.join(&exe_name);
+    let existing_exe = script_dir.join(&exe_name);
     if !built_exe.is_file() {
         return Err(format!(
             "PyInstaller завершился, но собранный файл не найден: {}",
@@ -496,6 +590,17 @@ fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<PathBu
         BuildStep::CleaningUp,
         "Копирование EXE и очистка временных файлов...",
     );
+    let target_exe = available_output_path(script_dir, &exe_name);
+    if target_exe != existing_exe {
+        log(
+            tx,
+            format!(
+                "Файл {} уже существует — новая сборка сохранена как {}",
+                existing_exe.display(),
+                target_exe.display()
+            ),
+        );
+    }
     fs::copy(&built_exe, &target_exe)
         .map_err(|e| format!("Не удалось скопировать EXE в {}: {e}", target_exe.display()))?;
     drop(temp_dir);
@@ -538,5 +643,61 @@ mod tests {
         assert_eq!(metadata_name("python-dotenv[cli]"), Some("python-dotenv"));
         assert_eq!(metadata_name("./local-package"), None);
         assert_eq!(metadata_name("https://example.invalid/pkg.whl"), None);
+    }
+
+    #[test]
+    fn same_package_handles_case_and_separators() {
+        assert!(same_package("Pillow", "pillow"));
+        assert!(same_package("scikit_learn", "scikit-learn"));
+        assert!(same_package("Discord.Py", "discord.py"));
+        assert!(!same_package("requests", "httpx"));
+        assert!(!same_package("discord.py", "discord-py"));
+    }
+
+    #[test]
+    fn existing_exe_gets_a_numbered_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = OsStr::new("app.exe");
+        assert_eq!(
+            available_output_path(dir.path(), name),
+            dir.path().join("app.exe")
+        );
+        fs::write(dir.path().join("app.exe"), b"old").unwrap();
+        assert_eq!(
+            available_output_path(dir.path(), name),
+            dir.path().join("app (1).exe")
+        );
+        fs::write(dir.path().join("app (1).exe"), b"old").unwrap();
+        let chosen = available_output_path(dir.path(), name);
+        assert_eq!(chosen, dir.path().join("app (2).exe"));
+        assert!(!chosen.exists());
+    }
+
+    #[test]
+    fn streaming_decodes_non_utf8_and_utf8_lines() {
+        let Ok(python) = find_python_executable() else {
+            eprintln!("Python не найден — проверка потокового чтения пропущена");
+            return;
+        };
+        let script = r#"import sys
+sys.stdout.buffer.write(b'\xd0\x9f\xd1\x80\xd0\xb8\xd0\xb2\xd0\xb5\xd1\x82\n')
+sys.stdout.buffer.write(b'\xcf\xf0\xe8\xe2\xe5\xf2\r\n')
+sys.stderr.buffer.write(b'\xcf\xf0\xe8\xe2\xe5\xf2\n')"#;
+        let mut cmd = Command::new(python);
+        cmd.args(["-I", "-X", "utf8", "-c", script]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        run_command_streaming(cmd, &tx, "проверка").unwrap();
+        let messages: Vec<LogMessage> = rx.try_iter().collect();
+        assert!(messages.iter().any(|message| message.text == "Привет"));
+        let replacements = "\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}";
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.text == replacements)
+                .count(),
+            2,
+            "оба потока должны пережить невалидный UTF-8"
+        );
+        assert!(messages.iter().all(|message| !message.is_error));
     }
 }

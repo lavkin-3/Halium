@@ -43,6 +43,21 @@ pub fn pypi_package(import_name: &str) -> Option<&'static str> {
         .map(|(_, package)| *package)
 }
 
+/// Проверяет, есть ли зависимость (по имени импорта или дистрибутива) в `PACKAGE_MAP`.
+pub fn is_known_package(dependency: &str) -> bool {
+    let name = dependency
+        .trim()
+        .split(|c: char| c.is_whitespace() || "<>=!~[;@".contains(c))
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    PACKAGE_MAP.iter().any(|(module, package)| {
+        module.to_ascii_lowercase().replace('_', "-") == name
+            || package.to_ascii_lowercase().replace('_', "-") == name
+    })
+}
+
 pub const GUI_MODULES: &[&str] = &[
     "tkinter",
     "customtkinter",
@@ -78,5 +93,16 @@ mod tests {
         assert_eq!(pypi_package("PIL"), Some("Pillow"));
         assert_eq!(pypi_package("Crypto"), Some("pycryptodome"));
         assert_eq!(pypi_package("requests"), None);
+    }
+
+    #[test]
+    fn marks_packages_outside_package_map_as_unknown() {
+        assert!(is_known_package("Pillow"));
+        assert!(is_known_package("pillow>=10"));
+        assert!(is_known_package("scikit_learn"));
+        assert!(is_known_package("discord.py"));
+        assert!(!is_known_package("requests"));
+        assert!(!is_known_package("halium_unknown_package"));
+        assert!(!is_known_package(""));
     }
 }

@@ -9,11 +9,13 @@ use crate::analyzer::analyze_python_script;
 use crate::builder::{
     find_python_executable, run_build_pipeline, BuildOptions, BuildStep, LogMessage,
 };
+use crate::package_map::is_known_package;
 use crate::process::hide_console;
 
 pub struct Py2ExeApp {
     pub script_path: Option<PathBuf>,
     pub dependencies: Vec<String>,
+    pub optional_dependencies: Vec<String>,
     pub new_dep_input: String,
     pub is_gui: bool,
     pub icon_path: Option<PathBuf>,
@@ -25,6 +27,7 @@ pub struct Py2ExeApp {
     pub log_messages: Vec<LogMessage>,
     pub completed_exe: Option<PathBuf>,
     pub error_message: Option<String>,
+    pub pending_unknown_confirmation: bool,
 
     rx_build: Option<Receiver<LogMessage>>,
 }
@@ -34,6 +37,7 @@ impl Default for Py2ExeApp {
         Self {
             script_path: None,
             dependencies: Vec::new(),
+            optional_dependencies: Vec::new(),
             new_dep_input: String::new(),
             is_gui: false,
             icon_path: None,
@@ -45,6 +49,7 @@ impl Default for Py2ExeApp {
             log_messages: Vec::new(),
             completed_exe: None,
             error_message: None,
+            pending_unknown_confirmation: false,
 
             rx_build: None,
         }
@@ -68,10 +73,12 @@ impl Py2ExeApp {
 
         self.script_path = None;
         self.dependencies.clear();
+        self.optional_dependencies.clear();
         self.is_gui = false;
         self.completed_exe = None;
         self.current_step = None;
         self.error_message = None;
+        self.pending_unknown_confirmation = false;
         self.log_messages.clear();
 
         let python = match find_python_executable() {
@@ -85,6 +92,7 @@ impl Py2ExeApp {
             Ok(result) => {
                 self.script_path = Some(path);
                 self.dependencies = result.external_packages;
+                self.optional_dependencies = result.optional_packages;
                 self.is_gui = result.is_gui;
                 if self.auto_build_on_drop {
                     self.start_build();
@@ -98,11 +106,42 @@ impl Py2ExeApp {
         if self.is_building {
             return;
         }
+        if self.script_path.is_none() {
+            self.error_message = Some("Сначала выберите .py файл".to_string());
+            return;
+        }
+        if self.has_unknown_dependencies() {
+            self.pending_unknown_confirmation = true;
+            return;
+        }
+        self.start_build_now();
+    }
+
+    pub fn has_unknown_dependencies(&self) -> bool {
+        self.dependencies.iter().any(|dep| !is_known_package(dep))
+    }
+
+    pub fn confirm_unknown_install(&mut self) {
+        if !self.pending_unknown_confirmation || self.is_building {
+            return;
+        }
+        self.pending_unknown_confirmation = false;
+        self.start_build_now();
+    }
+
+    pub fn cancel_unknown_install(&mut self) {
+        self.pending_unknown_confirmation = false;
+    }
+
+    fn start_build_now(&mut self) {
+        if self.is_building {
+            return;
+        }
         let Some(script_path) = self.script_path.clone() else {
             self.error_message = Some("Сначала выберите .py файл".to_string());
             return;
         };
-
+        self.pending_unknown_confirmation = false;
         self.is_building = true;
         self.completed_exe = None;
         self.error_message = None;
@@ -115,6 +154,7 @@ impl Py2ExeApp {
         let options = BuildOptions {
             script_path,
             dependencies: self.dependencies.clone(),
+            optional_dependencies: self.optional_dependencies.clone(),
             is_gui: self.is_gui,
             icon_path: self.icon_path.clone(),
             additional_data: self.additional_data.clone(),
@@ -371,19 +411,33 @@ impl eframe::App for Py2ExeApp {
                         ui.horizontal_wrapped(|ui| {
                             let mut to_remove = None;
                             for (idx, dep) in self.dependencies.iter().enumerate() {
-                                let tag_text = format!("📦 {} ✖", dep);
-                                if ui
-                                    .button(
-                                        RichText::new(tag_text)
-                                            .color(Color32::from_rgb(180, 210, 255)),
+                                let known = is_known_package(dep);
+                                let tag_text = if known {
+                                    format!("📦 {} ✖", dep)
+                                } else {
+                                    format!("⚠ {} (не проверен) ✖", dep)
+                                };
+                                let color = if known {
+                                    Color32::from_rgb(180, 210, 255)
+                                } else {
+                                    Color32::from_rgb(255, 180, 80)
+                                };
+                                let response = ui.button(RichText::new(tag_text).color(color));
+                                let response = if known {
+                                    response
+                                } else {
+                                    response.on_hover_text(
+                                        "Пакет не найден в package_map — проверьте имя перед установкой",
                                     )
-                                    .clicked()
-                                {
+                                };
+                                if response.clicked() {
                                     to_remove = Some(idx);
                                 }
                             }
                             if let Some(idx) = to_remove {
-                                self.dependencies.remove(idx);
+                                let removed = self.dependencies.remove(idx);
+                                self.optional_dependencies
+                                    .retain(|dep| !dep.eq_ignore_ascii_case(&removed));
                             }
                         });
 
@@ -443,5 +497,78 @@ impl eframe::App for Py2ExeApp {
                 });
             });
         });
+
+        if self.pending_unknown_confirmation {
+            let mut confirm = false;
+            let mut cancel = false;
+            egui::Window::new("Подтверждение установки зависимостей")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.label("Будут установлены следующие пакеты:");
+                    ui.label(RichText::new("PyInstaller").strong());
+                    for dep in &self.dependencies {
+                        let known = is_known_package(dep);
+                        let optional = self
+                            .optional_dependencies
+                            .iter()
+                            .any(|item| item.eq_ignore_ascii_case(dep));
+                        let mut text = if known {
+                            format!("📦 {dep}")
+                        } else {
+                            format!("⚠ {dep} — не проверен (нет в package_map)")
+                        };
+                        if optional {
+                            text.push_str(" (опционально)");
+                        }
+                        let color = if known {
+                            Color32::from_rgb(180, 210, 255)
+                        } else {
+                            Color32::from_rgb(255, 180, 80)
+                        };
+                        ui.colored_label(color, text);
+                    }
+                    ui.add_space(6.0);
+                    ui.label("Установка начнётся только после подтверждения.");
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("✅ Установить и собрать").clicked() {
+                            confirm = true;
+                        }
+                        if ui.button("Отмена").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if confirm {
+                self.confirm_unknown_install();
+            } else if cancel {
+                self.cancel_unknown_install();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_dependencies_wait_for_confirmation() {
+        let mut app = Py2ExeApp::default();
+        app.script_path = Some(PathBuf::from("halium_missing_script.py"));
+        app.dependencies = vec!["Pillow".to_string()];
+        assert!(!app.has_unknown_dependencies());
+
+        app.dependencies.push("requests".to_string());
+        assert!(app.has_unknown_dependencies());
+        app.start_build();
+        assert!(!app.is_building);
+        assert!(app.pending_unknown_confirmation);
+        assert!(app.rx_build.is_none());
+
+        app.cancel_unknown_install();
+        assert!(!app.pending_unknown_confirmation);
     }
 }

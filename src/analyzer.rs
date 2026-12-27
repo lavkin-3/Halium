@@ -9,6 +9,8 @@ use crate::process::hide_console;
 pub struct AnalysisResult {
     /// Сторонние дистрибутивы PyPI, необходимые скрипту.
     pub external_packages: Vec<String>,
+    /// Дистрибутивы, которые импортируются только как опциональные.
+    pub optional_packages: Vec<String>,
     /// Найден ли GUI-фреймворк (включая импорты из локальных модулей).
     pub is_gui: bool,
 }
@@ -35,6 +37,7 @@ def main():
     pending = []
     visited = set()
     imports = set()
+    optional_imports = set()
 
     def add_file(path, module, is_package):
         key = path.resolve()
@@ -76,10 +79,10 @@ def main():
                     local = True
         return local
 
-    def add_import(name):
+    def add_import(name, optional=False):
         top = name.split(".")[0]
         if top.isidentifier():
-            imports.add(top)
+            (optional_imports if optional else imports).add(top)
 
     def resolve_relative(level, module, package, path):
         parts = package.split(".") if package else []
@@ -103,6 +106,10 @@ def main():
             self.typing_module_names = {"typing"}
             self.import_module_names = set()
             self.importlib_module_names = {"importlib"}
+            self.optional_depth = 0
+
+        def add_import(self, name):
+            add_import(name, self.optional_depth > 0)
 
         def visit_Import(self, node):
             for alias in node.names:
@@ -113,7 +120,7 @@ def main():
                 if top == "importlib":
                     self.importlib_module_names.add(bound)
                 if not enqueue_module(alias.name):
-                    add_import(alias.name)
+                    self.add_import(alias.name)
 
         def visit_ImportFrom(self, node):
             module = node.module or ""
@@ -133,7 +140,7 @@ def main():
 
             base_local = enqueue_module(target) if target else True
             if not base_local and not node.level:
-                add_import(target)
+                self.add_import(target)
 
             for alias in node.names:
                 if alias.name != "*":
@@ -146,6 +153,35 @@ def main():
                     self.visit(child)
             else:
                 self.generic_visit(node)
+
+        def catches_import_error(self, handler):
+            if handler.type is None:
+                return False
+
+            def matches(exc):
+                if isinstance(exc, ast.Name):
+                    return exc.id in {"ImportError", "ModuleNotFoundError"}
+                return isinstance(exc, ast.Attribute) and exc.attr in {
+                    "ImportError",
+                    "ModuleNotFoundError",
+                }
+
+            if isinstance(handler.type, ast.Tuple):
+                return any(matches(exc) for exc in handler.type.elts)
+            return matches(handler.type)
+
+        def visit_Try(self, node):
+            optional = any(self.catches_import_error(handler) for handler in node.handlers)
+            self.optional_depth += optional
+            for child in node.body:
+                self.visit(child)
+            self.optional_depth -= optional
+            for handler in node.handlers:
+                self.visit(handler)
+            for child in node.orelse:
+                self.visit(child)
+            for child in node.finalbody:
+                self.visit(child)
 
         def is_type_checking(self, node):
             if isinstance(node, ast.Name):
@@ -185,9 +221,9 @@ def main():
                             level = len(name) - len(name.lstrip("."))
                             target = resolve_relative(level, name[level:], package, self.path)
                             if not enqueue_module(target):
-                                add_import(target)
+                                self.add_import(target)
                     elif not enqueue_module(name):
-                        add_import(name)
+                        self.add_import(name)
             self.generic_visit(node)
 
     add_file(entry, "__main__", False)
@@ -203,6 +239,8 @@ def main():
         print(f"STDLIB {name}")
     for name in sorted(imports):
         print(f"IMPORT {name}")
+    for name in sorted(optional_imports - imports):
+        print(f"OPTIONAL {name}")
 
 
 if __name__ == "__main__":
@@ -252,6 +290,7 @@ pub fn analyze_python_script(
         .map_err(|e| format!("Некорректный UTF-8 в выводе анализатора: {e}"))?;
     let mut stdlib = HashSet::new();
     let mut imported = HashSet::new();
+    let mut optional_imported = HashSet::new();
     for line in stdout.lines() {
         if let Some(name) = line.strip_prefix("STDLIB ") {
             if !name.is_empty() {
@@ -261,31 +300,52 @@ pub fn analyze_python_script(
             if !name.is_empty() {
                 imported.insert(name.to_string());
             }
+        } else if let Some(name) = line.strip_prefix("OPTIONAL ") {
+            if !name.is_empty() {
+                optional_imported.insert(name.to_string());
+            }
         }
     }
     if stdlib.is_empty() {
         return Err("Анализатор Python не вернул список стандартной библиотеки".to_string());
     }
 
-    let mut external = HashSet::new();
+    let mut required_packages = HashSet::new();
+    let mut optional_external = HashSet::new();
     let mut is_gui = false;
-    for module in imported {
+    for module in imported.iter().chain(optional_imported.iter()) {
         if GUI_MODULES.contains(&module.as_str()) {
             is_gui = true;
         }
-        if stdlib.contains(&module) {
+    }
+    for module in &imported {
+        if stdlib.contains(module) {
             continue;
         }
-        let package = pypi_package(&module).unwrap_or(module.as_str());
+        let package = pypi_package(module).unwrap_or(module.as_str());
         if !package.is_empty() {
-            external.insert(package.to_string());
+            required_packages.insert(package.to_string());
         }
     }
+    for module in &optional_imported {
+        if imported.contains(module) || stdlib.contains(module) {
+            continue;
+        }
+        let package = pypi_package(module).unwrap_or(module.as_str());
+        if !package.is_empty() && !required_packages.contains(package) {
+            optional_external.insert(package.to_string());
+        }
+    }
+    let mut external = required_packages;
+    external.extend(optional_external.iter().cloned());
     let mut external_packages: Vec<String> = external.into_iter().collect();
     external_packages.sort();
+    let mut optional_packages: Vec<String> = optional_external.into_iter().collect();
+    optional_packages.sort();
 
     Ok(AnalysisResult {
         external_packages,
+        optional_packages,
         is_gui,
     })
 }

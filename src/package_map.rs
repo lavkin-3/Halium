@@ -43,19 +43,102 @@ pub fn pypi_package(import_name: &str) -> Option<&'static str> {
         .map(|(_, package)| *package)
 }
 
-/// Проверяет, есть ли зависимость (по имени импорта или дистрибутива) в `PACKAGE_MAP`.
+/// Популярные пакеты, у которых имя импорта совпадает с именем на PyPI.
+pub const KNOWN_PACKAGES: &[&str] = &[
+    "requests",
+    "numpy",
+    "pandas",
+    "scipy",
+    "matplotlib",
+    "flask",
+    "fastapi",
+    "uvicorn",
+    "django",
+    "pydantic",
+    "sqlalchemy",
+    "httpx",
+    "aiohttp",
+    "click",
+    "typer",
+    "rich",
+    "tqdm",
+    "colorama",
+    "pytest",
+    "openpyxl",
+    "psutil",
+    "pyinstaller",
+    "pygments",
+    "jinja2",
+    "cryptography",
+    "paramiko",
+    "selenium",
+    "playwright",
+    "sympy",
+    "networkx",
+    "lxml",
+    "toml",
+    "tomli",
+    "attrs",
+    "packaging",
+    "urllib3",
+    "certifi",
+    "chardet",
+    "idna",
+    "customtkinter",
+    "pygame",
+    "pyqt5",
+    "pyqt6",
+    "pyside6",
+    "kivy",
+    "boto3",
+    "loguru",
+    "watchdog",
+    "tabulate",
+    "torch",
+    "transformers",
+    "gradio",
+    "streamlit",
+];
+
+fn normalize_package_name(name: &str) -> String {
+    let mut normalized = String::with_capacity(name.len());
+    let mut separator = false;
+    for ch in name.chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !separator {
+                normalized.push('-');
+                separator = true;
+            }
+        } else {
+            normalized.push(ch.to_ascii_lowercase());
+            separator = false;
+        }
+    }
+    normalized
+}
+
+/// Сравнивает имена пакетов по правилам PyPI (PEP 503).
+pub fn same_package(left: &str, right: &str) -> bool {
+    normalize_package_name(left) == normalize_package_name(right)
+}
+
+/// Проверяет, есть ли зависимость (по имени импорта или дистрибутива) в `PACKAGE_MAP`
+/// или в списке популярных пакетов `KNOWN_PACKAGES`.
 pub fn is_known_package(dependency: &str) -> bool {
     let name = dependency
         .trim()
         .split(|c: char| c.is_whitespace() || "<>=!~[;@".contains(c))
         .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .replace('_', "-");
-    PACKAGE_MAP.iter().any(|(module, package)| {
-        module.to_ascii_lowercase().replace('_', "-") == name
-            || package.to_ascii_lowercase().replace('_', "-") == name
-    })
+        .unwrap_or("");
+    if name.is_empty() {
+        return false;
+    }
+    PACKAGE_MAP
+        .iter()
+        .any(|(module, package)| same_package(module, name) || same_package(package, name))
+        || KNOWN_PACKAGES
+            .iter()
+            .any(|package| same_package(package, name))
 }
 
 pub const GUI_MODULES: &[&str] = &[
@@ -96,12 +179,13 @@ mod tests {
     }
 
     #[test]
-    fn marks_packages_outside_package_map_as_unknown() {
+    fn marks_packages_outside_known_lists_as_unknown() {
         assert!(is_known_package("Pillow"));
         assert!(is_known_package("pillow>=10"));
         assert!(is_known_package("scikit_learn"));
         assert!(is_known_package("discord.py"));
-        assert!(!is_known_package("requests"));
+        assert!(is_known_package("requests"));
+        assert!(is_known_package("numpy"));
         assert!(!is_known_package("halium_unknown_package"));
         assert!(!is_known_package(""));
     }

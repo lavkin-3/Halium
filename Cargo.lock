@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "halium"
-version = "2.0.1"
+version = "2.0.2"
 dependencies = [
  "eframe",
  "rfd",

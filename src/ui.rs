@@ -7,9 +7,10 @@ use rfd::FileDialog;
 
 use crate::analyzer::analyze_python_script;
 use crate::builder::{
-    find_python_executable, run_build_pipeline, BuildOptions, BuildStep, LogMessage,
+    find_python_executable, run_build_pipeline, split_dependencies, BuildOptions, BuildStep,
+    LogMessage,
 };
-use crate::package_map::is_known_package;
+use crate::package_map::{is_known_package, same_package};
 use crate::process::hide_console;
 
 pub struct Py2ExeApp {
@@ -133,6 +134,12 @@ impl Py2ExeApp {
         self.pending_unknown_confirmation = false;
     }
 
+    fn remove_dependency(&mut self, index: usize) {
+        let removed = self.dependencies.remove(index);
+        self.optional_dependencies
+            .retain(|dep| !same_package(dep, &removed));
+    }
+
     fn start_build_now(&mut self) {
         if self.is_building {
             return;
@@ -151,10 +158,12 @@ impl Py2ExeApp {
         let (tx, rx) = channel();
         self.rx_build = Some(rx);
 
+        let (dependencies, optional_dependencies) =
+            split_dependencies(&self.dependencies, &self.optional_dependencies);
         let options = BuildOptions {
             script_path,
-            dependencies: self.dependencies.clone(),
-            optional_dependencies: self.optional_dependencies.clone(),
+            dependencies,
+            optional_dependencies,
             is_gui: self.is_gui,
             icon_path: self.icon_path.clone(),
             additional_data: self.additional_data.clone(),
@@ -427,7 +436,7 @@ impl eframe::App for Py2ExeApp {
                                     response
                                 } else {
                                     response.on_hover_text(
-                                        "Пакет не найден в package_map — проверьте имя перед установкой",
+                                        "Пакет не найден в package_map / KNOWN_PACKAGES — проверьте имя перед установкой",
                                     )
                                 };
                                 if response.clicked() {
@@ -435,9 +444,7 @@ impl eframe::App for Py2ExeApp {
                                 }
                             }
                             if let Some(idx) = to_remove {
-                                let removed = self.dependencies.remove(idx);
-                                self.optional_dependencies
-                                    .retain(|dep| !dep.eq_ignore_ascii_case(&removed));
+                                self.remove_dependency(idx);
                             }
                         });
 
@@ -513,11 +520,11 @@ impl eframe::App for Py2ExeApp {
                         let optional = self
                             .optional_dependencies
                             .iter()
-                            .any(|item| item.eq_ignore_ascii_case(dep));
+                            .any(|item| same_package(item, dep));
                         let mut text = if known {
                             format!("📦 {dep}")
                         } else {
-                            format!("⚠ {dep} — не проверен (нет в package_map)")
+                            format!("⚠ {dep} — не проверен (нет в известных списках)")
                         };
                         if optional {
                             text.push_str(" (опционально)");
@@ -558,10 +565,14 @@ mod tests {
     fn unknown_dependencies_wait_for_confirmation() {
         let mut app = Py2ExeApp::default();
         app.script_path = Some(PathBuf::from("halium_missing_script.py"));
-        app.dependencies = vec!["Pillow".to_string()];
+        app.dependencies = vec![
+            "Pillow".to_string(),
+            "requests".to_string(),
+            "numpy".to_string(),
+        ];
         assert!(!app.has_unknown_dependencies());
 
-        app.dependencies.push("requests".to_string());
+        app.dependencies.push("halium_unknown_ui_pkg".to_string());
         assert!(app.has_unknown_dependencies());
         app.start_build();
         assert!(!app.is_building);
@@ -570,5 +581,15 @@ mod tests {
 
         app.cancel_unknown_install();
         assert!(!app.pending_unknown_confirmation);
+    }
+
+    #[test]
+    fn removing_a_dependency_removes_its_optional_copy() {
+        let mut app = Py2ExeApp::default();
+        app.dependencies = vec!["discord-py".to_string(), "requests".to_string()];
+        app.optional_dependencies = vec!["discord.py".to_string()];
+        app.remove_dependency(0);
+        assert_eq!(app.dependencies, vec!["requests".to_string()]);
+        assert!(app.optional_dependencies.is_empty());
     }
 }

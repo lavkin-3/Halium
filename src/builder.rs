@@ -9,7 +9,7 @@ use std::sync::mpsc::Sender;
 
 use which::which;
 
-use crate::package_map::COLLECT_ALL_MODULES;
+use crate::package_map::{same_package, COLLECT_ALL_MODULES};
 use crate::process::hide_console;
 
 #[derive(Debug, Clone)]
@@ -307,10 +307,6 @@ fn metadata_name(dep: &str) -> Option<&str> {
     (!name.is_empty()).then_some(name)
 }
 
-fn same_package(left: &str, right: &str) -> bool {
-    left.to_ascii_lowercase().replace('_', "-") == right.to_ascii_lowercase().replace('_', "-")
-}
-
 fn collect_all_modules(dependencies: &[String]) -> Vec<&'static str> {
     COLLECT_ALL_MODULES
         .iter()
@@ -322,6 +318,23 @@ fn collect_all_modules(dependencies: &[String]) -> Vec<&'static str> {
         })
         .map(|(module, _)| *module)
         .collect()
+}
+
+/// Делит зависимости на обязательные и опциональные, сравнивая имена по PEP 503.
+pub fn split_dependencies(
+    dependencies: &[String],
+    optional_dependencies: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let required = dependencies
+        .iter()
+        .filter(|dep| {
+            !optional_dependencies
+                .iter()
+                .any(|opt| same_package(opt, dep))
+        })
+        .cloned()
+        .collect();
+    (required, optional_dependencies.to_vec())
 }
 
 fn available_output_path(dir: &Path, file_name: &OsStr) -> PathBuf {
@@ -347,7 +360,7 @@ fn available_output_path(dir: &Path, file_name: &OsStr) -> PathBuf {
     unreachable!("exhausted all output file suffixes")
 }
 
-fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<PathBuf, String> {
+pub fn build_script(options: BuildOptions, tx: &Sender<LogMessage>) -> Result<PathBuf, String> {
     let BuildOptions {
         script_path,
         dependencies,
@@ -646,12 +659,31 @@ mod tests {
     }
 
     #[test]
-    fn same_package_handles_case_and_separators() {
+    fn same_package_follows_pep_503() {
         assert!(same_package("Pillow", "pillow"));
         assert!(same_package("scikit_learn", "scikit-learn"));
         assert!(same_package("Discord.Py", "discord.py"));
-        assert!(!same_package("requests", "httpx"));
-        assert!(!same_package("discord.py", "discord-py"));
+        assert!(same_package("discord.py", "discord-py"));
+        assert!(same_package("discord.py", "discord_py"));
+        assert!(same_package("Foo__Bar", "foo.-bar"));
+        assert!(!same_package("requests", "requests-toolbelt"));
+        assert!(!same_package("pillow", "pil"));
+    }
+
+    #[test]
+    fn splits_optional_dependencies_from_the_full_list() {
+        let all = vec![
+            "requests".to_string(),
+            "nonexistent_opt_pkg".to_string(),
+            "discord-py".to_string(),
+        ];
+        let optional = vec!["nonexistent_opt_pkg".to_string(), "discord.py".to_string()];
+        let (required, optional) = split_dependencies(&all, &optional);
+        assert_eq!(required, vec!["requests".to_string()]);
+        assert_eq!(
+            optional,
+            vec!["nonexistent_opt_pkg".to_string(), "discord.py".to_string()]
+        );
     }
 
     #[test]

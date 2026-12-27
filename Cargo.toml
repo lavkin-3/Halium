@@ -1,9 +1,9 @@
 [package]
 name = "halium"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2021"
 description = "Fast, automated desktop compiler from Python scripts (.py) into standalone executables (.exe) written in Rust"
-license = "GPL-3.0"
+license = "GPL-3.0-only"
 
 [dependencies]
 eframe = "0.29"
